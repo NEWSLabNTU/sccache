@@ -28,6 +28,7 @@ pub struct MockStorage {
     tx: mpsc::UnboundedSender<Result<Cache>>,
     delay: Option<Duration>,
     preprocessor_cache_mode: bool,
+    basedirs: Vec<Vec<u8>>,
 }
 
 impl MockStorage {
@@ -39,7 +40,14 @@ impl MockStorage {
             rx: Arc::new(Mutex::new(rx)),
             delay,
             preprocessor_cache_mode,
+            basedirs: vec![],
         }
+    }
+
+    /// The same storage, reporting `basedirs` as its configured base directories.
+    pub(crate) fn with_basedirs(mut self, basedirs: Vec<Vec<u8>>) -> MockStorage {
+        self.basedirs = basedirs;
+        self
     }
 
     /// Queue up `res` to be returned as the next result from `Storage::get`.
@@ -50,6 +58,9 @@ impl MockStorage {
 
 #[async_trait]
 impl Storage for MockStorage {
+    fn basedirs(&self) -> &[Vec<u8>] {
+        &self.basedirs
+    }
     async fn get(&self, _key: &str) -> Result<Cache> {
         if let Some(delay) = self.delay {
             sleep(delay).await;

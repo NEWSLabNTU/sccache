@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::env::consts::DLL_EXTENSION;
 #[cfg(feature = "dist-client")]
 use std::env::consts::{DLL_PREFIX, EXE_EXTENSION};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
 use std::hash::Hash;
@@ -1392,10 +1392,14 @@ where
         _may_dist: bool,
         pool: &tokio::runtime::Handle,
         _rewrite_includes_only: bool,
-        _storage: Arc<dyn Storage>,
+        storage: Arc<dyn Storage>,
         _cache_control: CacheControl,
     ) -> Result<HashResult<T>> {
         trace!("[{}]: generate_hash_key", self.parsed_args.crate_name);
+        // `SCCACHE_BASEDIRS` for Rust: the base directories are removed from
+        // every hashed path (an argument, a `CARGO_*` or dep-info env value, the
+        // cwd), so the same crate built under two checkout paths gets one key.
+        let basedirs = storage.basedirs();
         // TODO: this doesn't produce correct arguments if they should be concatenated - should use iter_os_strings
         let os_string_arguments: Vec<(OsString, Option<OsString>)> = self
             .parsed_args
@@ -1538,7 +1542,7 @@ where
                 .chain(sortables)
                 .flat_map(|(arg, val)| iter::once(arg).chain(val.as_ref()))
                 .fold(OsString::new(), |mut a, b| {
-                    a.push(b);
+                    a.push(strip_basedir_from_value(b, basedirs));
                     a
                 })
         };
@@ -1562,7 +1566,7 @@ where
         for (var, val) in env_deps.iter() {
             var.hash(&mut HashToDigest { digest: &mut m });
             m.update(b"=");
-            val.hash(&mut HashToDigest { digest: &mut m });
+            strip_basedir_from_value(val, basedirs).hash(&mut HashToDigest { digest: &mut m });
         }
         let mut env_vars: Vec<_> = env_vars
             .iter()
@@ -1593,10 +1597,17 @@ where
 
             var.hash(&mut HashToDigest { digest: &mut m });
             m.update(b"=");
-            val.hash(&mut HashToDigest { digest: &mut m });
+            strip_basedir_from_value(val, basedirs).hash(&mut HashToDigest { digest: &mut m });
         }
         // 9. The cwd of the compile. This will wind up in the rlib.
-        cwd.hash(&mut HashToDigest { digest: &mut m });
+        //    Under a base directory, only its part below the base directory is
+        //    hashed: the rlib then names the paths of whichever checkout built
+        //    it first, which is the trade `SCCACHE_BASEDIRS` makes for C too
+        //    (use `--remap-path-prefix` where the embedded paths matter).
+        match strip_basedir_from_value(cwd.as_os_str(), basedirs) {
+            Cow::Borrowed(_) => cwd.hash(&mut HashToDigest { digest: &mut m }),
+            Cow::Owned(rel) => Path::new(&rel).hash(&mut HashToDigest { digest: &mut m }),
+        }
         // 10. The version of the compiler.
         self.version.hash(&mut HashToDigest { digest: &mut m });
 
@@ -2716,6 +2727,53 @@ fn parse_rustc_z_ls(stdout: &str) -> Result<Vec<&str>> {
     Ok(dep_names)
 }
 
+/// `value` with a base directory removed, for hashing: `<basedir>rest` becomes
+/// `rest`, `<key>=<basedir>rest` becomes `<key>=rest` (`-L dependency=…`,
+/// `--remap-path-prefix=…`), and a value equal to a base directory without its
+/// trailing slash (a cwd) becomes empty. Of several matching base directories
+/// the longest wins. A value that matches none is returned borrowed and
+/// unchanged, so a build with no base directories hashes exactly as before.
+///
+/// Like `strip_basedirs` for C, the base directories are matched as given
+/// (`Config` stores each with one trailing slash).
+#[cfg(unix)]
+fn strip_basedir_from_value<'a>(value: &'a OsStr, basedirs: &[Vec<u8>]) -> Cow<'a, OsStr> {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    if basedirs.is_empty() {
+        return Cow::Borrowed(value);
+    }
+    let bytes = value.as_bytes();
+    let starts = iter::once(0).chain(bytes.iter().position(|&c| c == b'=').map(|i| i + 1));
+    for start in starts {
+        let rest = &bytes[start..];
+        let matched = basedirs
+            .iter()
+            .filter_map(|dir| {
+                let bare = dir.strip_suffix(b"/").unwrap_or(dir);
+                if rest.starts_with(dir) {
+                    Some(dir.len())
+                } else if !bare.is_empty() && rest == bare {
+                    Some(bare.len())
+                } else {
+                    None
+                }
+            })
+            .max();
+        if let Some(len) = matched {
+            let mut out = bytes[..start].to_vec();
+            out.extend_from_slice(&rest[len..]);
+            return Cow::Owned(OsString::from_vec(out));
+        }
+    }
+    Cow::Borrowed(value)
+}
+
+/// Not yet on Windows: values are hashed as given there.
+#[cfg(not(unix))]
+fn strip_basedir_from_value<'a>(value: &'a OsStr, _basedirs: &[Vec<u8>]) -> Cow<'a, OsStr> {
+    Cow::Borrowed(value)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -3625,6 +3683,20 @@ proc_macro false
     where
         F: Fn(&Path) -> Result<()>,
     {
+        hash_key_with_basedirs(f, args, env_vars, pre_func, preprocessor_cache_mode, vec![])
+    }
+
+    fn hash_key_with_basedirs<F>(
+        f: &TestFixture,
+        args: &[&'static str],
+        env_vars: &[(OsString, OsString)],
+        pre_func: F,
+        preprocessor_cache_mode: bool,
+        basedirs: Vec<Vec<u8>>,
+    ) -> String
+    where
+        F: Fn(&Path) -> Result<()>,
+    {
         let oargs = args.iter().map(OsString::from).collect::<Vec<OsString>>();
         let parsed_args = match parse_arguments(&oargs, f.tempdir.path()) {
             CompilerArguments::Ok(parsed_args) => parsed_args,
@@ -3667,12 +3739,89 @@ proc_macro false
                 false,
                 &pool,
                 false,
-                Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                Arc::new(MockStorage::new(None, preprocessor_cache_mode).with_basedirs(basedirs)),
                 CacheControl::Default,
             )
             .wait()
             .unwrap()
             .key
+    }
+
+    /// The base directory of a fixture, as `Config` stores one: absolute, with
+    /// one trailing slash.
+    fn basedir_of(f: &TestFixture) -> Vec<u8> {
+        let mut dir = f.tempdir.path().as_os_str().as_encoded_bytes().to_vec();
+        dir.push(b'/');
+        dir
+    }
+
+    /// The same crate under two checkout paths: different keys as given, one
+    /// key once each path is a base directory. The cwd, the `-L dependency=`
+    /// path and `CARGO_MANIFEST_DIR` all name the checkout.
+    #[cfg(unix)]
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
+    fn test_equal_hashes_across_basedirs(preprocessor_cache_mode: bool) {
+        let one = TestFixture::new();
+        let two = TestFixture::new();
+        let args = &[
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+        ];
+        let env = |f: &TestFixture| {
+            vec![(
+                OsString::from("CARGO_MANIFEST_DIR"),
+                f.tempdir.path().join("foo").into_os_string(),
+            )]
+        };
+        let key = |f: &TestFixture, basedirs| {
+            hash_key_with_basedirs(f, args, &env(f), nothing, preprocessor_cache_mode, basedirs)
+        };
+        assert_ne!(
+            key(&one, vec![]),
+            key(&two, vec![]),
+            "the paths are not in the key"
+        );
+        assert_eq!(
+            key(&one, vec![basedir_of(&one)]),
+            key(&two, vec![basedir_of(&two)])
+        );
+        // A base directory that matches nothing leaves the key as it was.
+        assert_eq!(
+            key(&one, vec![]),
+            key(&one, vec![b"/nowhere/at/all/".to_vec()])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_strip_basedir_from_value() {
+        let dirs = vec![b"/work/a/".to_vec(), b"/work/a/b/".to_vec()];
+        let strip = |v: &str| strip_basedir_from_value(OsStr::new(v), &dirs).into_owned();
+        assert_eq!(strip("/work/a/src/lib.rs"), "src/lib.rs");
+        assert_eq!(strip("/work/a/b/x"), "x", "the longest base directory wins");
+        assert_eq!(
+            strip("dependency=/work/a/target/deps"),
+            "dependency=target/deps"
+        );
+        assert_eq!(strip("/work/a"), "", "a cwd equal to the base directory");
+        assert_eq!(
+            strip("/work/ab/x"),
+            "/work/ab/x",
+            "a path that only shares a prefix"
+        );
+        assert_eq!(strip("src/lib.rs"), "src/lib.rs");
+        assert!(matches!(
+            strip_basedir_from_value(OsStr::new("/elsewhere"), &dirs),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[allow(clippy::unnecessary_unwrap)]
